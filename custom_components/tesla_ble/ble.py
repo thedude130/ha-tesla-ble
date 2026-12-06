@@ -58,6 +58,10 @@ class TeslaBleTransport:
     def is_connected(self) -> bool:
         return self._client is not None and self._client.is_connected
 
+    @property
+    def name(self) -> str:
+        return self._name
+
     def set_notify_callback(self, callback: Callable[[bytes], None] | None) -> None:
         self._notify_callback = callback
 
@@ -198,8 +202,9 @@ class HaBleAdapter(tesla_ble.BleAdapter):
             self._reject_resend = None
             if payload == rejected:
                 _LOGGER.warning(
-                    "Not resending a vehicle-data request the car already refused "
-                    "because the reply exceeds the BLE response limit"
+                    "%s: not resending a vehicle-data request the car already refused "
+                    "because the reply exceeds the BLE response limit",
+                    self._transport.name,
                 )
                 return False
         if not self._transport.is_connected:

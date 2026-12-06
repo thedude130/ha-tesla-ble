@@ -715,6 +715,13 @@ class TeslaBLEManager:
                 completed_at=dt_util.utcnow().isoformat(),
             )
             self._note_mtu_poll(state, name, result)
+        if result.failure:
+            _LOGGER.warning(
+                "%s: %s failed (%s)",
+                self.device_name,
+                name,
+                result.error_message or result.outcome,
+            )
 
     def _note_mtu_poll(self, state: str, name: str, result: tesla_ble.CommandResult) -> None:
         """Back off a group whose reply does not fit, and let a later success through."""
@@ -735,8 +742,9 @@ class TeslaBLEManager:
         self._mtu_backoff_until[state] = time.monotonic() + MTU_POLL_BACKOFF_SECONDS
         self._last_poll_error = "response_mtu_exceeded"
         _LOGGER.warning(
-            "Skipping %s for %s minutes: the car refused the reply as larger than the BLE "
+            "%s: skipping %s for %s minutes: the car refused the reply as larger than the BLE "
             "response limit. Other data and commands continue. Force refresh tries this group again.",
+            self.device_name,
             name,
             MTU_POLL_BACKOFF_SECONDS // 60,
         )
@@ -1223,6 +1231,9 @@ class TeslaBLEManager:
             self._last_activity = time.monotonic()
             self._vehicle.vcsec_poll()
             wake_policy = tesla_ble.WakePolicy.WAKE_IF_NEEDED if self.can_wake else tesla_ble.WakePolicy.NO_WAKE_SKIP
+            # Groups are already one command at a time in the library queue.
+            # A time-expired group refreshes its signature once and then releases
+            # the link, so the rest of this refresh is not stuck behind a retry budget.
             self._queue_infotainment_polls(wake_policy, force=True)
             self._vehicle.software_update_poll(wake_policy)
             self._poll_policy.on_poll(monotonic_ms())
