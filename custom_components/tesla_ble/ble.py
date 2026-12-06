@@ -174,6 +174,10 @@ class HaBleAdapter(tesla_ble.BleAdapter):
     def __init__(self, transport: TeslaBleTransport) -> None:
         super().__init__()
         self._transport = transport
+        self._last_request: bytes | None = None
+        # Set when the car refuses the in-flight reply as larger than the MTU.
+        # The library resends those same bytes; that resend gets the same fault.
+        self._reject_resend: bytes | None = None
 
     def connect(self, address: str) -> None:
         # Connection lifecycle is owned by the manager.
@@ -182,8 +186,24 @@ class HaBleAdapter(tesla_ble.BleAdapter):
     def disconnect(self) -> None:
         pass
 
+    def note_response_too_large(self) -> None:
+        """Remember the request the car just refused, so its resend is not written."""
+        if self._last_request is not None:
+            self._reject_resend = self._last_request
+
     def write(self, data: bytes) -> bool:
+        payload = bytes(data)
+        if self._reject_resend is not None:
+            rejected = self._reject_resend
+            self._reject_resend = None
+            if payload == rejected:
+                _LOGGER.warning(
+                    "Not resending a vehicle-data request the car already refused "
+                    "because the reply exceeds the BLE response limit"
+                )
+                return False
         if not self._transport.is_connected:
             return False
-        self._transport.queue_write(bytes(data))
+        self._last_request = payload
+        self._transport.queue_write(payload)
         return True
