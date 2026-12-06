@@ -50,7 +50,7 @@
     "tesla_ble"
   ],
   "requirements": [
-    "tesla-ble==6.5.0"
+    "tesla-ble @ git+https://github.com/thedude130/tesla-ble.git@2b8ba652e6100a9d35f045fdd30abc53a5947d6d"
   ],
-  "version": "1.1.13"
+  "version": "1.1.14"
 }

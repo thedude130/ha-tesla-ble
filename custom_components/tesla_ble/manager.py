@@ -99,8 +99,10 @@ POLL_STATE_NAMES = {
 # The car accepted the request and refused to send a reply larger than its
 # BLE response cap. Resending the same request gets the same fault.
 MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED = 25
-# After that fault, leave the group alone long enough that one oversized
-# reply cannot occupy the link on every poll. A force refresh tries again.
+# Safety net for a reply that is still too large after the library offers
+# zlib compression. Skip that GetVehicleData group (Drive, Closures, and the
+# rest) so one refusal cannot occupy the link on every poll. A force refresh
+# tries the group again.
 MTU_POLL_BACKOFF_SECONDS = 600
 
 
@@ -716,7 +718,9 @@ class TeslaBLEManager:
 
     def _note_mtu_poll(self, state: str, name: str, result: tesla_ble.CommandResult) -> None:
         """Back off a group whose reply does not fit, and let a later success through."""
-        if state not in INFOTAINMENT_STATES:
+        # Every GetVehicleData group, including Closures and software update.
+        # Drive State is the usual one; Closures has tripped the same cap.
+        if state not in INFOTAINMENT_STATES and state != "software_update_state":
             return
         message = result.error_message or ""
         # A fault the library does not attribute comes back as a failed resend

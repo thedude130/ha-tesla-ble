@@ -1947,6 +1947,13 @@ def _mtu_fault_frame(request_uuid: bytes | None = None) -> bytes:
 def test_routable_message_fault_reads_only_cleartext_status() -> None:
     assert manager_module.routable_message_fault(_mtu_fault_frame()) == 25
     assert manager_module.routable_message_fault(_mtu_fault_frame(b"\x5a" * 16)) == 25
+    # Closures faults from the car also carry a from-domain, a routing address, and a UUID.
+    routed = bytearray()
+    routed += bytes([0x32, 18, 0x12, 16]) + (b"\xa5" * 16)
+    routed += bytes([0x3A, 2, 0x08, 0x03])
+    routed += bytes([0x62, 4, 0x08, 0x02, 0x10, 25])
+    routed += bytes([0x92, 0x03, 16]) + (b"\x5a" * 16)
+    assert manager_module.routable_message_fault(len(routed).to_bytes(2, "big") + bytes(routed)) == 25
     # OPERATIONSTATUS_OK with the same fault code is not a refusal.
     ok = bytes([0x00, 0x04, 0x62, 0x02, 0x10, 25])
     assert manager_module.routable_message_fault(ok) is None
@@ -2021,3 +2028,47 @@ async def test_unmatched_mtu_fault_releases_the_link(hass, sim, monkeypatch, has
     await hass.services.async_call("lock", "lock", {"entity_id": lock_id}, blocking=True)
     await settle(hass, ticks=6)
     assert manager.last_command == "Lock: ok"
+
+
+async def test_closures_mtu_fault_backs_off_without_holding_the_link(hass, sim, monkeypatch, hass_storage):
+    """Closures is a GetVehicleData group too; a mismatched UUID must not retry for ~18s."""
+    entry, client = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(
+        hass,
+        lambda: manager.closures_state and manager.charge_state and manager._vehicle.pending_command_count == 0,
+    )
+    manager.polling = False
+    manager._infotainment_cycles = 0
+
+    seen = {"messages": 0}
+    original = client.sim.on_client_frame
+    fault = _mtu_fault_frame(b"\x5a" * 16)
+
+    class _FaultOnThirdMessage:
+        def on_client_frame(self, frame):
+            info = tesla_ble.parse_frame_info(frame)
+            if info.get("to_domain") == 3 and info.get("payload") == "message":
+                seen["messages"] += 1
+                # charge, climate, then closures.
+                if seen["messages"] == 3:
+                    return [fault]
+            return original(frame)
+
+    client.sim = _FaultOnThirdMessage()
+    started = time.monotonic()
+    manager._queue_infotainment_polls(tesla_ble.WakePolicy.NO_WAKE_SKIP, force=False)
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0, max_ticks=250)
+    assert time.monotonic() - started < 8
+    assert manager._poll_attempts["closures_state"]["outcome"] == "failed"
+    assert manager._poll_attempts["drive_state"]["outcome"] == "success"
+    backoff = manager.polling_diagnostics["groups"]["closures_state"]["mtu_backoff_seconds"]
+    assert backoff is not None and backoff > 0
+    assert seen["messages"] == 5
+
+    before = seen["messages"]
+    manager._infotainment_cycles = 1
+    manager._queue_infotainment_polls(tesla_ble.WakePolicy.NO_WAKE_SKIP, force=False)
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
+    # charge, climate, tire, drive — closures stays in backoff.
+    assert seen["messages"] == before + 4
