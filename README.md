@@ -18,8 +18,9 @@ near the car. No custom ESPHome vehicle component is required.
 - **Sleep-friendly polling:** automatic updates do not deliberately wake the car.
 
 Optional controls appear after the vehicle reports support. Not every vehicle
-supports every feature. AC outlet state, battery cutoff, and time remaining
-appear only after a charge-state reply includes those fields.
+supports every feature. The Cybertruck tailgate is open-only. AC outlet
+state, battery cutoff, and time remaining appear only after a charge-state
+reply includes those fields.
 
 ## Requirements
 

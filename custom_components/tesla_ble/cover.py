@@ -10,10 +10,17 @@ from homeassistant.components.cover import (
     CoverEntityFeature,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .binary_sensor import _any, _closure, _window_attributes
-from .closures import frunk_close_available, frunk_stop_available, is_cybertruck, powered_frunk
+from .closures import (
+    frunk_close_available,
+    frunk_stop_available,
+    is_cybertruck,
+    powered_frunk,
+    trunk_close_available,
+)
 from .const import TeslaBLEConfigEntry
 from .entity import TeslaBLEEntity, async_add_supported_entities
 from .manager import TeslaBLEManager
@@ -52,10 +59,16 @@ async def async_setup_entry(
 class TeslaTrunkCover(TeslaBLEEntity, CoverEntity):
     _attr_translation_key = "trunk"
     _attr_device_class = CoverDeviceClass.DOOR
-    _attr_supported_features = CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE
 
     def __init__(self, manager: TeslaBLEManager) -> None:
         super().__init__(manager, "cover_trunk", "vehicle_status")
+
+    @property
+    def supported_features(self) -> CoverEntityFeature:
+        features = CoverEntityFeature.OPEN
+        if trunk_close_available(self.manager.vin):
+            features |= CoverEntityFeature.CLOSE
+        return features
 
     @property
     def is_closed(self) -> bool | None:
@@ -66,6 +79,8 @@ class TeslaTrunkCover(TeslaBLEEntity, CoverEntity):
         await self.manager.async_open_trunk()
 
     async def async_close_cover(self, **kwargs) -> None:
+        if not trunk_close_available(self.manager.vin):
+            raise HomeAssistantError("This tailgate closes by hand")
         await self.manager.async_close_trunk()
 
 

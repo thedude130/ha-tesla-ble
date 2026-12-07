@@ -35,6 +35,11 @@ def frunk_stop_available(powered: bool, front_trunk_raw: int | None) -> bool:
     return powered and front_trunk_raw in (_OPENING, _CLOSING)
 
 
+def trunk_close_available(vin: str) -> bool:
+    """Cybertruck tailgate releases and is closed by hand. Other models keep a powered close."""
+    return not is_cybertruck(vin)
+
+
 def reports_tonneau(vin: str, closures_state: dict[str, Any], vehicle_status: dict[str, Any]) -> bool:
     if is_cybertruck(vin):
         return True

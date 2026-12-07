@@ -6,6 +6,7 @@ from custom_components.tesla_ble.closures import (
     is_cybertruck,
     powered_frunk,
     reports_tonneau,
+    trunk_close_available,
 )
 
 CYBERTRUCK = "7G2CEHEE7SA061006"
@@ -22,6 +23,13 @@ def test_cybertruck_vin_is_the_powered_frunk_and_tonneau_fallback():
     assert reports_tonneau(CYBERTRUCK, {}, {})
     assert not reports_tonneau(MODEL_Y, {}, {})
     assert reports_tonneau(MODEL_Y, {"tonneau_percent_open": 40}, {})
+
+
+def test_cybertruck_tailgate_is_open_only():
+    assert not trunk_close_available(CYBERTRUCK)
+    assert trunk_close_available(MODEL_Y)
+    assert trunk_close_available("5YJ3E1EA0PF000001")
+    assert trunk_close_available("7SAXCBE6XPF000001")
 
 
 def test_frunk_close_only_when_powered_and_open_and_stop_only_while_moving():
