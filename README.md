@@ -12,13 +12,23 @@ near the car. No custom ESPHome vehicle component is required.
 - **Vehicle data:** battery, range, charging, temperatures, tire pressures,
   odometer, doors, locks, sleep state, estimated AC Energy, and battery Energy added.
 - **Controls:** locks, charging, charge limit/current, climate, fitted seat
-  heating/cooling, trunk/frunk, charge port, windows, lights, and horn.
+  heating/cooling, trunk, frunk, Cybertruck tonneau cover, charge port,
+  windows, lights, and horn.
 - **Bluetooth presence:** know when the car is nearby—not GPS tracking.
 - **Auto-discovery:** nearby cars appear in HA, ready to add and pair.
 - **Sleep-friendly polling:** automatic updates do not deliberately wake the car.
 
 Optional controls appear after the vehicle reports support. Not every vehicle
-supports every feature.
+supports every feature. Frunk close and stop are offered only on a powered
+frunk (a Cybertruck, or a frunk that has reported opening or closing), and
+only while it is open or moving. The tonneau cover is separate from the
+tailgate, which is open-only on a Cybertruck. Tonneau, frunk, and trunk
+position come from the VCSEC status when that sample is fresh or newer than
+the infotainment closures poll. AC outlet state, battery cutoff, and time remaining appear only
+after a charge-state reply includes those fields. They use the charge-state
+poll that already runs. A vehicle-data group whose reply is larger than the car's BLE
+response limit is skipped for 10 minutes; other groups and commands continue,
+and a force refresh tries that group again.
 
 ## Requirements
 

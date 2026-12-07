@@ -1933,3 +1933,242 @@ async def test_diagnostics_redact_identifiers(hass, sim, monkeypatch, hass_stora
     assert diagnostics["entry"]["data"]["vin"] == "**REDACTED**"
     assert diagnostics["entry"]["data"]["address"] == "**REDACTED**"
     assert diagnostics["connection"]["address"] == "**REDACTED**"
+
+
+def _mtu_fault_frame(request_uuid: bytes | None = None) -> bytes:
+    """Length-prefixed RoutableMessage whose cleartext status is RESPONSE_MTU_EXCEEDED."""
+    body = bytearray([0x62, 0x04, 0x08, 0x02, 0x10, 25])
+    if request_uuid is not None:
+        # RoutableMessage.request_uuid is field 50.
+        body += bytes([0x92, 0x03, len(request_uuid)]) + request_uuid
+    return len(body).to_bytes(2, "big") + bytes(body)
+
+
+def test_routable_message_fault_reads_only_cleartext_status() -> None:
+    assert manager_module.routable_message_fault(_mtu_fault_frame()) == 25
+    assert manager_module.routable_message_fault(_mtu_fault_frame(b"\x5a" * 16)) == 25
+    # Closures faults from the car also carry a from-domain, a routing address, and a UUID.
+    routed = bytearray()
+    routed += bytes([0x32, 18, 0x12, 16]) + (b"\xa5" * 16)
+    routed += bytes([0x3A, 2, 0x08, 0x03])
+    routed += bytes([0x62, 4, 0x08, 0x02, 0x10, 25])
+    routed += bytes([0x92, 0x03, 16]) + (b"\x5a" * 16)
+    assert manager_module.routable_message_fault(len(routed).to_bytes(2, "big") + bytes(routed)) == 25
+    # OPERATIONSTATUS_OK with the same fault code is not a refusal.
+    ok = bytes([0x00, 0x04, 0x62, 0x02, 0x10, 25])
+    assert manager_module.routable_message_fault(ok) is None
+    # The status bytes inside the encrypted payload (field 10) are not a fault.
+    nested = bytes([0x62, 0x04, 0x08, 0x02, 0x10, 25])
+    wrapped = bytes([0x52, len(nested)]) + nested
+    assert manager_module.routable_message_fault(len(wrapped).to_bytes(2, "big") + wrapped) is None
+    assert manager_module.routable_message_fault(b"\x00\x01\x00") is None
+
+
+async def test_unmatched_mtu_fault_releases_the_link(hass, sim, monkeypatch, hass_storage):
+    """A Drive State refusal that names some other request must not be resent for 16s.
+
+    tesla-ble 6.5.0 fails fast only when the fault carries no request UUID. A fault
+    that carries a different UUID is dropped, and the library then resends the same
+    request until max retries (~16s), which is the link-hold seen on the cars.
+    """
+    entry, client = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(
+        hass,
+        lambda: manager.drive_state and manager.charge_state and manager._vehicle.pending_command_count == 0,
+    )
+    manager.polling = False
+    manager._infotainment_cycles = 0
+    odometer = manager.drive_state.get("odometer_in_hundredths_of_a_mile")
+
+    seen = {"messages": 0}
+    original = client.sim.on_client_frame
+    fault = _mtu_fault_frame(b"\x5a" * 16)
+
+    class _FaultOnFifthMessage:
+        """Replace the fifth infotainment data request's reply with an MTU fault."""
+
+        def on_client_frame(self, frame):
+            info = tesla_ble.parse_frame_info(frame)
+            if info.get("to_domain") == 3 and info.get("payload") == "message":
+                seen["messages"] += 1
+                if seen["messages"] == 5:
+                    return [fault]
+            return original(frame)
+
+    client.sim = _FaultOnFifthMessage()
+    sim.set_battery_level(61)
+    started = time.monotonic()
+    manager._queue_infotainment_polls(tesla_ble.WakePolicy.NO_WAKE_SKIP, force=False)
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0, max_ticks=250)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 8, f"drive poll still held the link for {elapsed:.1f}s"
+    assert manager.charge_state["battery_level"] == 61
+    assert manager.drive_state.get("odometer_in_hundredths_of_a_mile") == odometer
+    attempt = manager._poll_attempts["drive_state"]
+    assert attempt["outcome"] == "failed"
+    assert manager.polling_diagnostics["last_error"] == "response_mtu_exceeded"
+    backoff = manager.polling_diagnostics["groups"]["drive_state"]["mtu_backoff_seconds"]
+    assert backoff is not None and backoff > 0
+    assert seen["messages"] == 5
+
+    before = seen["messages"]
+    manager._infotainment_cycles = 1
+    manager._queue_infotainment_polls(tesla_ble.WakePolicy.NO_WAKE_SKIP, force=False)
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
+    assert seen["messages"] == before + 4
+
+    manager._queue_infotainment_polls(tesla_ble.WakePolicy.NO_WAKE_SKIP, force=True)
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0, max_ticks=250)
+    assert time.monotonic() - started < 20
+    assert seen["messages"] > before + 4
+
+    lock_id = er.async_get(hass).async_get_entity_id("lock", DOMAIN, f"{VIN}_lock_doors")
+    await hass.services.async_call("lock", "lock", {"entity_id": lock_id}, blocking=True)
+    await settle(hass, ticks=6)
+    assert manager.last_command == "Lock: ok"
+
+
+async def test_closures_mtu_fault_backs_off_without_holding_the_link(hass, sim, monkeypatch, hass_storage):
+    """Closures is a GetVehicleData group too; a mismatched UUID must not retry for ~18s."""
+    entry, client = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(
+        hass,
+        lambda: manager.closures_state and manager.charge_state and manager._vehicle.pending_command_count == 0,
+    )
+    manager.polling = False
+    manager._infotainment_cycles = 0
+
+    seen = {"messages": 0}
+    original = client.sim.on_client_frame
+    fault = _mtu_fault_frame(b"\x5a" * 16)
+
+    class _FaultOnThirdMessage:
+        def on_client_frame(self, frame):
+            info = tesla_ble.parse_frame_info(frame)
+            if info.get("to_domain") == 3 and info.get("payload") == "message":
+                seen["messages"] += 1
+                # charge, climate, then closures.
+                if seen["messages"] == 3:
+                    return [fault]
+            return original(frame)
+
+    client.sim = _FaultOnThirdMessage()
+    started = time.monotonic()
+    manager._queue_infotainment_polls(tesla_ble.WakePolicy.NO_WAKE_SKIP, force=False)
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0, max_ticks=250)
+    assert time.monotonic() - started < 8
+    assert manager._poll_attempts["closures_state"]["outcome"] == "failed"
+    assert manager._poll_attempts["drive_state"]["outcome"] == "success"
+    backoff = manager.polling_diagnostics["groups"]["closures_state"]["mtu_backoff_seconds"]
+    assert backoff is not None and backoff > 0
+    assert seen["messages"] == 5
+
+    before = seen["messages"]
+    manager._infotainment_cycles = 1
+    manager._queue_infotainment_polls(tesla_ble.WakePolicy.NO_WAKE_SKIP, force=False)
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
+    # charge, climate, tire, drive — closures stays in backoff.
+    assert seen["messages"] == before + 4
+
+
+async def test_outlet_sensors_appear_only_when_the_car_reports_them(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    registry = er.async_get(hass)
+    await settle_until(hass, lambda: bool(manager.charge_state) and manager._vehicle.pending_command_count == 0)
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_sensor_outlet_state") is None
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_sensor_outlet_soc_limit") is None
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_sensor_outlet_time_remaining") is None
+
+    manager._on_charge_state(
+        {
+            **manager.charge_state,
+            "outlet_state": 1,
+            "outlet_soc_limit": 20,
+            "outlet_time_remaining": 90,
+        }
+    )
+    await hass.async_block_till_done()
+
+    assert state_of(hass, "sensor", f"{VIN}_sensor_outlet_state") == "Cabin and bed"
+    assert state_of(hass, "sensor", f"{VIN}_sensor_outlet_soc_limit") == "20"
+    assert float(state_of(hass, "sensor", f"{VIN}_sensor_outlet_time_remaining")) == 90
+    cutoff_id = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_sensor_outlet_soc_limit")
+    assert registry.async_get(cutoff_id).entity_category == EntityCategory.DIAGNOSTIC
+
+    manager._on_charge_state({**manager.charge_state, "outlet_state": 2})
+    await hass.async_block_till_done()
+    assert state_of(hass, "sensor", f"{VIN}_sensor_outlet_state") == "Cabin"
+    manager._on_charge_state({**manager.charge_state, "outlet_state": 0})
+    await hass.async_block_till_done()
+    assert state_of(hass, "sensor", f"{VIN}_sensor_outlet_state") == "Off"
+
+
+async def test_stale_closures_poll_does_not_hide_an_open_tonneau(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: bool(manager.vehicle_status) and manager._vehicle.pending_command_count == 0)
+    now = dt_util.utcnow()
+    manager.closures_state = {"tonneau_percent_open": 0, "tonneau_state": 0}
+    manager.state_observed_at["closures_state"] = now - timedelta(minutes=10)
+    manager._on_vehicle_status(
+        {
+            **manager.vehicle_status,
+            "asleep": False,
+            "tonneau_percent_open": 100,
+            "closures_raw": {**(manager.vehicle_status.get("closures_raw") or {}), "tonneau": 1},
+        }
+    )
+    await hass.async_block_till_done()
+    assert state_of(hass, "cover", f"{VIN}_cover_tonneau") == "open"
+    assert (
+        float(
+            hass.states.get(er.async_get(hass).async_get_entity_id("cover", DOMAIN, f"{VIN}_cover_tonneau")).attributes[
+                "current_position"
+            ]
+        )
+        == 100
+    )
+
+
+async def test_user_command_asks_to_drop_queued_polls(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
+    calls = []
+    monkeypatch.setattr(manager, "_drop_queued_polls", lambda: calls.append("drop"))
+    manager._queue_infotainment_polls(tesla_ble.WakePolicy.NO_WAKE_SKIP, force=True)
+    await manager.async_open_frunk()
+    assert calls == ["drop"]
+
+
+async def test_silent_poll_pauses_the_next_poll_batch(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
+    manager._note_poll_silence(
+        SimpleNamespace(
+            success=False,
+            skipped=False,
+            failure=True,
+            may_have_succeeded=True,
+            error_message="no reply after one resend",
+        )
+    )
+    before = manager._vehicle.pending_command_count
+    await manager._async_handle_polls()
+    assert manager._vehicle.pending_command_count == before
+    assert manager._polls_paused()
+
+
+async def test_closure_watch_reads_vcsec_instead_of_infotainment(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
+    manager._arm_closure_watch("tonneau", 5)
+    await manager._async_handle_polls()
+    assert manager._vehicle.pending_command_count == 1
+    assert manager.closure_motion("tonneau") == 5

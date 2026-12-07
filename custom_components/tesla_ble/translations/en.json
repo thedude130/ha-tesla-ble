@@ -166,6 +166,9 @@
       "frunk": {
         "name": "Frunk"
       },
+      "tonneau": {
+        "name": "Tonneau cover"
+      },
       "trunk": {
         "name": "Trunk"
       },
@@ -279,6 +282,15 @@
       },
       "charge_limit_reason": {
         "name": "Charge limit reason"
+      },
+      "outlet_state": {
+        "name": "AC outlet"
+      },
+      "outlet_soc_limit": {
+        "name": "Outlet battery cutoff"
+      },
+      "outlet_time_remaining": {
+        "name": "Outlet time remaining"
       }
     },
     "switch": {
