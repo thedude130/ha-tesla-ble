@@ -18,7 +18,8 @@ near the car. No custom ESPHome vehicle component is required.
 - **Sleep-friendly polling:** automatic updates do not deliberately wake the car.
 
 Optional controls appear after the vehicle reports support. Not every vehicle
-supports every feature.
+supports every feature. AC outlet state, battery cutoff, and time remaining
+appear only after a charge-state reply includes those fields.
 
 ## Requirements
 

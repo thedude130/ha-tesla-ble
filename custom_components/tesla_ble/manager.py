@@ -818,6 +818,7 @@ class TeslaBLEManager:
                     self._energy_last_session = session_energy
             self._save_energy()
         self._integrate_ac_energy(state)
+        self._remember_capabilities(state)
         self.charge_state = state
         self._received_state("charge_state")
 
@@ -896,6 +897,9 @@ class TeslaBLEManager:
                 "tonneau_percent_open",
                 "tonneau_state",
                 "tonneau_in_motion",
+                "outlet_state",
+                "outlet_soc_limit",
+                "outlet_time_remaining",
             }
         }
         if not observed.issubset(self.capabilities):

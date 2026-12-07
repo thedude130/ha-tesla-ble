@@ -25,6 +25,7 @@ from homeassistant.const import (
     UnitOfPressure,
     UnitOfSpeed,
     UnitOfTemperature,
+    UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -48,6 +49,16 @@ CHARGING_STATE_OPTIONS = [
 SHIFT_STATE_OPTIONS = ["P", "R", "N", "D", "SNA", "Invalid", "Unknown"]
 IEC61851_OPTIONS = ["A", "B", "C", "E", "F", "Unknown"]
 CHARGE_LIMIT_REASON_OPTIONS = ["None", "EVSE", "BattTempLow", "HighSoc", "Cabin", "Unknown"]
+# CarServer.ChargeState.OutletState: Off, CabinAndBed, Cabin.
+OUTLET_STATE_OPTIONS = ["Off", "Cabin and bed", "Cabin", "Unknown"]
+_OUTLET_STATE = {0: "Off", 1: "Cabin and bed", 2: "Cabin"}
+
+
+def _outlet_state(manager: TeslaBLEManager) -> str | None:
+    raw = manager.charge_state.get("outlet_state")
+    if not isinstance(raw, int):
+        return None
+    return _OUTLET_STATE.get(raw, "Unknown")
 
 
 def _odometer_miles(manager: TeslaBLEManager) -> float | None:
@@ -361,6 +372,34 @@ SENSOR_DESCRIPTIONS: tuple[TeslaSensorDescription, ...] = (
         value_fn=lambda m: m.charge_state.get("charge_limit_reason"),
         device_class=SensorDeviceClass.ENUM,
         options=CHARGE_LIMIT_REASON_OPTIONS,
+    ),
+    TeslaSensorDescription(
+        key="outlet_state",
+        icon="mdi:power-socket",
+        value_fn=_outlet_state,
+        device_class=SensorDeviceClass.ENUM,
+        options=OUTLET_STATE_OPTIONS,
+        supported_by=("outlet_state",),
+    ),
+    TeslaSensorDescription(
+        key="outlet_soc_limit",
+        icon="mdi:battery-arrow-down",
+        value_fn=lambda m: m.charge_state.get("outlet_soc_limit"),
+        device_class=SensorDeviceClass.BATTERY,
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        supported_by=("outlet_soc_limit",),
+    ),
+    TeslaSensorDescription(
+        key="outlet_time_remaining",
+        icon="mdi:timer-outline",
+        value_fn=lambda m: m.charge_state.get("outlet_time_remaining"),
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        supported_by=("outlet_time_remaining",),
     ),
     TeslaSensorDescription(
         key="last_command",

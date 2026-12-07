@@ -2072,3 +2072,36 @@ async def test_closures_mtu_fault_backs_off_without_holding_the_link(hass, sim, 
     await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
     # charge, climate, tire, drive — closures stays in backoff.
     assert seen["messages"] == before + 4
+
+
+async def test_outlet_sensors_appear_only_when_the_car_reports_them(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    registry = er.async_get(hass)
+    await settle_until(hass, lambda: bool(manager.charge_state) and manager._vehicle.pending_command_count == 0)
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_sensor_outlet_state") is None
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_sensor_outlet_soc_limit") is None
+    assert registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_sensor_outlet_time_remaining") is None
+
+    manager._on_charge_state(
+        {
+            **manager.charge_state,
+            "outlet_state": 1,
+            "outlet_soc_limit": 20,
+            "outlet_time_remaining": 90,
+        }
+    )
+    await hass.async_block_till_done()
+
+    assert state_of(hass, "sensor", f"{VIN}_sensor_outlet_state") == "Cabin and bed"
+    assert state_of(hass, "sensor", f"{VIN}_sensor_outlet_soc_limit") == "20"
+    assert float(state_of(hass, "sensor", f"{VIN}_sensor_outlet_time_remaining")) == 90
+    cutoff_id = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_sensor_outlet_soc_limit")
+    assert registry.async_get(cutoff_id).entity_category == EntityCategory.DIAGNOSTIC
+
+    manager._on_charge_state({**manager.charge_state, "outlet_state": 2})
+    await hass.async_block_till_done()
+    assert state_of(hass, "sensor", f"{VIN}_sensor_outlet_state") == "Cabin"
+    manager._on_charge_state({**manager.charge_state, "outlet_state": 0})
+    await hass.async_block_till_done()
+    assert state_of(hass, "sensor", f"{VIN}_sensor_outlet_state") == "Off"
