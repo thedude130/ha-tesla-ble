@@ -50,7 +50,7 @@
     "tesla_ble"
   ],
   "requirements": [
-    "tesla-ble @ https://github.com/thedude130/tesla-ble/releases/download/wheels-cp314-1ef5bfdd871d041d7264c3a867246069932a3a72/tesla_ble-6.6.4-cp314-cp314-musllinux_1_2_x86_64.whl#sha256=1ed9e0277027c2a2e4748a84e76a327ee7ad1d2044aab09e4f173282f78f5071"
+    "tesla-ble @ https://github.com/thedude130/tesla-ble/releases/download/wheels-cp314-55801df684b27101ec1e6abb2de5b38d8825560a/tesla_ble-6.6.5-cp314-cp314-musllinux_1_2_x86_64.whl#sha256=78a8308b81dd993be02904f763c1c27ef11b6645998a370633f14e5156e536ac"
   ],
-  "version": "1.1.18"
+  "version": "1.1.19"
 }
