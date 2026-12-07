@@ -95,6 +95,98 @@ POLL_STATE_NAMES = {
     "Tire Pressure Poll": "tire_pressure_state",
     "Software Update Poll": "software_update_state",
 }
+# UniversalMessage.MessageFault.MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED.
+# The car accepted the request and refused to send a reply larger than its
+# BLE response cap. Resending the same request gets the same fault.
+MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED = 25
+# Safety net for a reply that is still too large after the library offers
+# zlib compression. Skip that GetVehicleData group (Drive, Closures, and the
+# rest) so one refusal cannot occupy the link on every poll. A force refresh
+# tries the group again.
+MTU_POLL_BACKOFF_SECONDS = 600
+
+
+def _read_varint(buf: bytes, index: int) -> tuple[int, int] | None:
+    """Read one protobuf varint. Returns (value, next index)."""
+    value = 0
+    shift = 0
+    while index < len(buf) and shift < 64:
+        byte = buf[index]
+        index += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, index
+        shift += 7
+    return None
+
+
+def _protobuf_message(buf: bytes) -> dict[int, list[tuple[int, int | bytes]]] | None:
+    """Map field number to (wire type, varint or length-delimited bytes)."""
+    fields: dict[int, list[tuple[int, int | bytes]]] = {}
+    index = 0
+    while index < len(buf):
+        key = _read_varint(buf, index)
+        if key is None:
+            return None
+        tag, index = key
+        field, wire = tag >> 3, tag & 7
+        value: int | bytes
+        if wire == 0:
+            decoded = _read_varint(buf, index)
+            if decoded is None:
+                return None
+            value, index = decoded
+        elif wire == 2:
+            decoded = _read_varint(buf, index)
+            if decoded is None:
+                return None
+            length, index = decoded
+            if length < 0 or index + length > len(buf):
+                return None
+            value = buf[index : index + length]
+            index += length
+        elif wire == 1:
+            if index + 8 > len(buf):
+                return None
+            value = buf[index : index + 8]
+            index += 8
+        elif wire == 5:
+            if index + 4 > len(buf):
+                return None
+            value = buf[index : index + 4]
+            index += 4
+        else:
+            return None
+        fields.setdefault(field, []).append((wire, value))
+    return fields
+
+
+def routable_message_fault(frame: bytes) -> int | None:
+    """Signed-message fault of one length-prefixed RoutableMessage, if it is an error.
+
+    Only the cleartext MessageStatus (field 12) counts. The same bytes nested
+    inside the encrypted payload are not a fault.
+    """
+    if len(frame) < 2:
+        return None
+    length = int.from_bytes(frame[:2], "big")
+    if len(frame) != 2 + length:
+        return None
+    message = _protobuf_message(frame[2:])
+    if message is None:
+        return None
+    status = next((value for wire, value in message.get(12, ()) if wire == 2 and isinstance(value, bytes)), None)
+    if not status:
+        return None
+    fields = _protobuf_message(status)
+    if fields is None:
+        return None
+    operation = next((value for wire, value in fields.get(1, ()) if wire == 0 and isinstance(value, int)), None)
+    fault = next((value for wire, value in fields.get(2, ()) if wire == 0 and isinstance(value, int)), None)
+    # UniversalMessage.OperationStatus.OPERATIONSTATUS_ERROR
+    if operation != 2:
+        return None
+    return fault if isinstance(fault, int) else None
 
 
 def monotonic_ms() -> int:
@@ -148,6 +240,7 @@ class TeslaBLEManager:
         self.rssi: int | None = None
         self.polling = True
         self.capabilities: set[str] = set()
+        self._powered_frunk_seen = False
 
         self._listeners: list[Callable[[], None]] = []
         self._last_activity = 0.0
@@ -173,6 +266,9 @@ class TeslaBLEManager:
         self._poll_decision: dict[str, Any] = {}
         self._poll_attempts: dict[str, dict[str, Any]] = {}
         self._last_poll_error: str | None = None
+        self._mtu_backoff_until: dict[str, float] = {}
+        self._response_too_large = False
+        self._infotainment_cycles = 0
         self._pairing_notification_id = f"{DOMAIN}_pairing_{entry.entry_id}"
         self._pairing_pending = False
         self._pairing_tasks: set[asyncio.Task] = set()
@@ -299,6 +395,7 @@ class TeslaBLEManager:
         self._vehicle.set_software_update_state_callback(self._on_software_update_state)
         self._vehicle.set_key_not_paired_callback(self._on_key_not_paired)
         self._vehicle.set_poll_result_callback(self._on_poll_result)
+        self._vehicle.set_raw_message_callback(self._on_raw_message)
 
     def _key_id(self) -> bytes | None:
         key = self._store.load("private_key")
@@ -581,6 +678,11 @@ class TeslaBLEManager:
         ):
             self._record_genuine_activity()
         self.vehicle_status = status
+        raw = (status.get("closures_raw") or {}).get("front_trunk")
+        if raw in (5, 6):
+            self._powered_frunk_seen = True
+        if "tonneau_percent_open" in status:
+            self._remember_capabilities({"tonneau_percent_open": status["tonneau_percent_open"]})
         if status.get("asleep") is not False:
             self._poll_policy.begin_probe_window(monotonic_ms(), 0)
             self._probe_pending = False
@@ -599,6 +701,16 @@ class TeslaBLEManager:
         self._last_genuine_activity = time.monotonic()
         self._poll_policy.reset()
 
+    def _on_raw_message(self, frame: bytes) -> None:
+        """Notice a reply the car refused before the library resends the request."""
+        if routable_message_fault(frame) != MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED:
+            return
+        if not any(attempt.get("outcome") == "pending" for attempt in self._poll_attempts.values()):
+            return
+        self._response_too_large = True
+        self._ble_adapter.note_response_too_large()
+        _LOGGER.debug("Vehicle refused a data reply: ERROR_RESPONSE_MTU_EXCEEDED")
+
     def _on_poll_result(self, name: str, result: tesla_ble.CommandResult) -> None:
         if state := POLL_STATE_NAMES.get(name):
             attempt = self._poll_attempts.setdefault(state, {})
@@ -608,6 +720,84 @@ class TeslaBLEManager:
                 error=result.error_message,
                 completed_at=dt_util.utcnow().isoformat(),
             )
+            self._note_mtu_poll(state, name, result)
+        if result.failure:
+            _LOGGER.warning(
+                "%s: %s failed (%s)",
+                self.device_name,
+                name,
+                result.error_message or result.outcome,
+            )
+
+    def _note_mtu_poll(self, state: str, name: str, result: tesla_ble.CommandResult) -> None:
+        """Back off a group whose reply does not fit, and let a later success through."""
+        # Every GetVehicleData group, including Closures and software update.
+        # Drive State is the usual one; Closures has tripped the same cap.
+        if state not in INFOTAINMENT_STATES and state != "software_update_state":
+            return
+        message = result.error_message or ""
+        # A fault the library does not attribute comes back as a failed resend
+        # ("BLE write failed" or "Max retries exceeded"), not as an MTU error.
+        refused = "MTU" in message.upper() or (self._response_too_large and result.failure)
+        if result.success:
+            self._mtu_backoff_until.pop(state, None)
+        if result.success or result.skipped or refused:
+            self._response_too_large = False
+        if not refused:
+            return
+        self._mtu_backoff_until[state] = time.monotonic() + MTU_POLL_BACKOFF_SECONDS
+        self._last_poll_error = "response_mtu_exceeded"
+        _LOGGER.warning(
+            "%s: skipping %s for %s minutes: the car refused the reply as larger than the BLE "
+            "response limit. Other data and commands continue. Force refresh tries this group again.",
+            self.device_name,
+            name,
+            MTU_POLL_BACKOFF_SECONDS // 60,
+        )
+
+    def _mtu_poll_suppressed(self, state: str, *, force: bool) -> bool:
+        if force:
+            return False
+        return time.monotonic() < self._mtu_backoff_until.get(state, 0.0)
+
+    def _queue_infotainment_polls(self, wake_policy: tesla_ble.WakePolicy, *, force: bool) -> None:
+        """Queue one request per group.
+
+        Drive state is last. Its reply is the one that outgrows the car's BLE
+        response cap (an active route, and newer firmware's mileage list), and
+        a group in backoff is not queued so a refusal cannot sit on the link.
+        """
+        queued: list[str] = []
+        groups = (
+            ("charge_state", self._vehicle.charge_state_poll),
+            ("climate_state", self._vehicle.climate_state_poll),
+            ("closures_state", self._vehicle.closures_state_poll),
+            ("tire_pressure_state", self._vehicle.tire_pressure_poll),
+        )
+        for state, poll in groups:
+            if self._mtu_poll_suppressed(state, force=force):
+                _LOGGER.debug("Skipping %s poll after a reply that exceeded the BLE response limit", state)
+                continue
+            poll(wake_policy)
+            queued.append(state)
+        self._infotainment_cycles += 1
+        # Match Vehicle::infotainment_poll: software update rides every fifth cycle.
+        # Force refresh requests it itself.
+        if (
+            not force
+            and self._vehicle.is_connected
+            and self._infotainment_cycles % 5 == 0
+            and not self._mtu_poll_suppressed("software_update_state", force=False)
+        ):
+            self._vehicle.software_update_poll(wake_policy)
+            queued.append("software_update_state")
+        if not self._mtu_poll_suppressed("drive_state", force=force):
+            self._vehicle.drive_state_poll(wake_policy)
+            queued.append("drive_state")
+        elif not force:
+            _LOGGER.debug("Skipping drive_state poll after a reply that exceeded the BLE response limit")
+        if queued:
+            self._poll_attempts.update({state: {"outcome": "pending"} for state in queued})
 
     def _on_charge_state(self, state: dict[str, Any]) -> None:
         session_energy = state.get("charge_energy_added")
@@ -703,6 +893,9 @@ class TeslaBLEManager:
                 "cabin_overheat_protection",
                 "cop_activation_temperature",
                 "sun_roof_percent_open",
+                "tonneau_percent_open",
+                "tonneau_state",
+                "tonneau_in_motion",
             }
         }
         if not observed.issubset(self.capabilities):
@@ -864,6 +1057,9 @@ class TeslaBLEManager:
                     "fresh": self.state_fresh(state),
                     "available": self.state_available(state),
                     "poll": self._poll_attempts.get(state),
+                    "mtu_backoff_seconds": (
+                        max(0.0, self._mtu_backoff_until[state] - now) if state in self._mtu_backoff_until else None
+                    ),
                 }
                 for state in TELEMETRY_STATES
             },
@@ -926,8 +1122,7 @@ class TeslaBLEManager:
             self.state_fresh("vehicle_status") and self.vehicle_status.get("asleep") is False
         ):
             self._last_poll_error = None
-            self._poll_attempts.update({state: {"outcome": "pending"} for state in INFOTAINMENT_STATES})
-            self._vehicle.infotainment_poll(tesla_ble.WakePolicy.NO_WAKE_SKIP)
+            self._queue_infotainment_polls(tesla_ble.WakePolicy.NO_WAKE_SKIP, force=False)
             self._poll_policy.on_poll(now_ms)
         self._refresh_pending = False
         await self._transport.async_flush()
@@ -1045,7 +1240,10 @@ class TeslaBLEManager:
             self._last_activity = time.monotonic()
             self._vehicle.vcsec_poll()
             wake_policy = tesla_ble.WakePolicy.WAKE_IF_NEEDED if self.can_wake else tesla_ble.WakePolicy.NO_WAKE_SKIP
-            self._vehicle.infotainment_poll(wake_policy)
+            # Groups are already one command at a time in the library queue.
+            # A time-expired group refreshes its signature once and then releases
+            # the link, so the rest of this refresh is not stuck behind a retry budget.
+            self._queue_infotainment_polls(wake_policy, force=True)
             self._vehicle.software_update_poll(wake_policy)
             self._poll_policy.on_poll(monotonic_ms())
             self._refresh_pending = False
@@ -1190,6 +1388,26 @@ class TeslaBLEManager:
 
     async def async_open_frunk(self) -> None:
         await self.async_command("Open Frunk", lambda cb: self._vehicle.open_frunk(cb))
+
+    async def async_close_frunk(self) -> None:
+        _LOGGER.info("%s: Close Frunk", self.device_name)
+        await self.async_command("Close Frunk", lambda cb: self._vehicle.close_frunk(cb))
+
+    async def async_stop_frunk(self) -> None:
+        _LOGGER.info("%s: Stop Frunk", self.device_name)
+        await self.async_command("Stop Frunk", lambda cb: self._vehicle.stop_frunk(cb))
+
+    async def async_open_tonneau(self) -> None:
+        _LOGGER.info("%s: Open Tonneau", self.device_name)
+        await self.async_command("Open Tonneau", lambda cb: self._vehicle.open_tonneau(cb))
+
+    async def async_close_tonneau(self) -> None:
+        _LOGGER.info("%s: Close Tonneau", self.device_name)
+        await self.async_command("Close Tonneau", lambda cb: self._vehicle.close_tonneau(cb))
+
+    async def async_stop_tonneau(self) -> None:
+        _LOGGER.info("%s: Stop Tonneau", self.device_name)
+        await self.async_command("Stop Tonneau", lambda cb: self._vehicle.stop_tonneau(cb))
 
     async def async_open_charge_port(self) -> None:
         await self.async_command("Open Charge Port", lambda cb: self._vehicle.open_charge_port(cb))
