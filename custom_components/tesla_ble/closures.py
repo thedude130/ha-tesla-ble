@@ -35,6 +35,29 @@ def frunk_stop_available(powered: bool, front_trunk_raw: int | None) -> bool:
     return powered and front_trunk_raw in (_OPENING, _CLOSING)
 
 
+def preferred_sample(
+    vcsec_value: Any,
+    vcsec_at: Any,
+    car_value: Any,
+    car_at: Any,
+    *,
+    vcsec_fresh: bool,
+) -> Any:
+    """Pick a closure reading.
+
+    VCSEC VehicleStatus is the authority while it is fresh (vehicle-command
+    ``BodyControllerState``). Carserver ClosuresState is only a fallback, and
+    an older sample never replaces a newer one.
+    """
+    if vcsec_value is not None and vcsec_fresh:
+        return vcsec_value
+    if vcsec_value is not None and car_value is not None and vcsec_at is not None and car_at is not None:
+        return vcsec_value if vcsec_at >= car_at else car_value
+    if vcsec_value is not None:
+        return vcsec_value
+    return car_value
+
+
 def trunk_close_available(vin: str) -> bool:
     """Cybertruck tailgate releases and is closed by hand. Other models keep a powered close."""
     return not is_cybertruck(vin)

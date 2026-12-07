@@ -23,6 +23,7 @@ from homeassistant.util import dt as dt_util
 import tesla_ble
 
 from .ble import HaBleAdapter, TeslaBleTransport
+from .closures import preferred_sample
 from .const import (
     CONF_ADDRESS,
     CONF_DISCONNECT_DELAY,
@@ -75,6 +76,12 @@ RSSI_MAX_AGE_SECONDS = 300
 ARRIVAL_ABSENCE_SECONDS = 300
 PROBE_WINDOW_SECONDS = 180
 REFRESH_COOLDOWN_SECONDS = 660
+# vehicle-command does not read state after a closure command. While a cover
+# is moving, ask VCSEC for status a few times instead of polling infotainment.
+CLOSURE_WATCH_READS = 4
+CLOSURE_WATCH_INTERVAL_SECONDS = 2
+# After a poll gets silence, do not start the next batch immediately.
+POLL_SILENCE_PAUSE_SECONDS = 8
 
 # Infotainment data arrives on the current poll cadence; the vehicle status
 # arrives from VCSEC, and update state only refreshes on demand.
@@ -241,6 +248,10 @@ class TeslaBLEManager:
         self.polling = True
         self.capabilities: set[str] = set()
         self._powered_frunk_seen = False
+        self._closure_motion: dict[str, int] = {}
+        self._closure_watch_left = 0
+        self._closure_watch_next = 0.0
+        self._poll_pause_until = 0.0
 
         self._listeners: list[Callable[[], None]] = []
         self._last_activity = 0.0
@@ -681,6 +692,8 @@ class TeslaBLEManager:
         raw = (status.get("closures_raw") or {}).get("front_trunk")
         if raw in (5, 6):
             self._powered_frunk_seen = True
+        if "tonneau_percent_open" in status or "closures_raw" in status:
+            self._closure_motion.clear()
         if "tonneau_percent_open" in status:
             self._remember_capabilities({"tonneau_percent_open": status["tonneau_percent_open"]})
         if status.get("asleep") is not False:
@@ -721,6 +734,7 @@ class TeslaBLEManager:
                 completed_at=dt_util.utcnow().isoformat(),
             )
             self._note_mtu_poll(state, name, result)
+            self._note_poll_silence(result)
         if result.failure:
             _LOGGER.warning(
                 "%s: %s failed (%s)",
@@ -728,6 +742,47 @@ class TeslaBLEManager:
                 name,
                 result.error_message or result.outcome,
             )
+
+    def preferred_closure_value(self, vcsec_value: Any, car_value: Any) -> Any:
+        """VCSEC status when it is fresh or newer; carserver only as the fallback."""
+        return preferred_sample(
+            vcsec_value,
+            self.state_observed_at.get("vehicle_status"),
+            car_value,
+            self.state_observed_at.get("closures_state"),
+            vcsec_fresh=self.state_fresh("vehicle_status"),
+        )
+
+    def closure_motion(self, key: str) -> int | None:
+        return self._closure_motion.get(key)
+
+    def _arm_closure_watch(self, key: str, motion: int | None) -> None:
+        if motion is None:
+            self._closure_motion.pop(key, None)
+        else:
+            self._closure_motion[key] = motion
+        self._closure_watch_left = CLOSURE_WATCH_READS
+        self._closure_watch_next = 0.0
+        self._notify()
+
+    def _note_poll_silence(self, result: tesla_ble.CommandResult) -> None:
+        if result.success or result.skipped or not result.failure:
+            return
+        message = (result.error_message or "").lower()
+        if "mtu" in message:
+            return
+        if result.may_have_succeeded or "no reply" in message or "max retries" in message:
+            self._poll_pause_until = time.monotonic() + POLL_SILENCE_PAUSE_SECONDS
+
+    def _polls_paused(self) -> bool:
+        return time.monotonic() < self._poll_pause_until
+
+    def _drop_queued_polls(self) -> None:
+        # Present once the library build includes drop_queued_polls. Older
+        # wheels keep the in-flight request and the queued polls behind it.
+        drop = getattr(self._vehicle, "drop_queued_polls", None)
+        if drop is not None:
+            drop()
 
     def _note_mtu_poll(self, state: str, name: str, result: tesla_ble.CommandResult) -> None:
         """Back off a group whose reply does not fit, and let a later success through."""
@@ -1096,8 +1151,26 @@ class TeslaBLEManager:
         }
         return decision
 
+    def _run_closure_watch(self) -> bool:
+        """Read VCSEC status a few times after a closure command. Not an infotainment poll."""
+        if self._closure_watch_left <= 0 or time.monotonic() < self._closure_watch_next:
+            return False
+        if not self._transport.is_connected or self._vehicle.pending_command_count:
+            return False
+        self._closure_watch_left -= 1
+        self._closure_watch_next = time.monotonic() + CLOSURE_WATCH_INTERVAL_SECONDS
+        self._poll_attempts["vehicle_status"] = {"outcome": "pending"}
+        self._vehicle.vcsec_poll(tesla_ble.WakePolicy.NO_WAKE_SKIP)
+        self._next_vcsec_poll = time.monotonic() + self.vcsec_poll_interval
+        return True
+
     async def _async_handle_polls(self) -> None:
         if not self.polling or self._key_rejected or self._vehicle.pending_command_count:
+            return
+        if self._run_closure_watch():
+            await self._transport.async_flush()
+            return
+        if self._polls_paused():
             return
         now = time.monotonic()
         now_ms = monotonic_ms()
@@ -1209,6 +1282,7 @@ class TeslaBLEManager:
             self._last_activity = time.monotonic()
             self.last_command = f"{name}: pending"
             self._notify()
+            self._drop_queued_polls()
             action(self._make_result_callback(name))
             await self._transport.async_flush()
 
@@ -1385,32 +1459,40 @@ class TeslaBLEManager:
         await self.async_command("Unlatch Driver Door", lambda cb: self._vehicle.unlatch_driver_door(cb))
 
     async def async_open_trunk(self) -> None:
+        self._arm_closure_watch("rear_trunk", 5)
         await self.async_command("Open Trunk", lambda cb: self._vehicle.open_trunk(cb))
 
     async def async_close_trunk(self) -> None:
+        self._arm_closure_watch("rear_trunk", 6)
         await self.async_command("Close Trunk", lambda cb: self._vehicle.close_trunk(cb))
 
     async def async_open_frunk(self) -> None:
+        self._arm_closure_watch("front_trunk", 5)
         await self.async_command("Open Frunk", lambda cb: self._vehicle.open_frunk(cb))
 
     async def async_close_frunk(self) -> None:
         _LOGGER.info("%s: Close Frunk", self.device_name)
+        self._arm_closure_watch("front_trunk", 6)
         await self.async_command("Close Frunk", lambda cb: self._vehicle.close_frunk(cb))
 
     async def async_stop_frunk(self) -> None:
         _LOGGER.info("%s: Stop Frunk", self.device_name)
+        self._arm_closure_watch("front_trunk", None)
         await self.async_command("Stop Frunk", lambda cb: self._vehicle.stop_frunk(cb))
 
     async def async_open_tonneau(self) -> None:
         _LOGGER.info("%s: Open Tonneau", self.device_name)
+        self._arm_closure_watch("tonneau", 5)
         await self.async_command("Open Tonneau", lambda cb: self._vehicle.open_tonneau(cb))
 
     async def async_close_tonneau(self) -> None:
         _LOGGER.info("%s: Close Tonneau", self.device_name)
+        self._arm_closure_watch("tonneau", 6)
         await self.async_command("Close Tonneau", lambda cb: self._vehicle.close_tonneau(cb))
 
     async def async_stop_tonneau(self) -> None:
         _LOGGER.info("%s: Stop Tonneau", self.device_name)
+        self._arm_closure_watch("tonneau", None)
         await self.async_command("Stop Tonneau", lambda cb: self._vehicle.stop_tonneau(cb))
 
     async def async_open_charge_port(self) -> None:

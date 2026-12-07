@@ -141,12 +141,29 @@ class TeslaTonneauCover(TeslaBLEEntity, CoverEntity):
     def __init__(self, manager: TeslaBLEManager) -> None:
         super().__init__(manager, "cover_tonneau", "vehicle_status")
 
+    def _bounded(self, value: Any) -> int | None:
+        return value if isinstance(value, int) and 0 <= value <= 100 else None
+
     def _percent(self) -> int | None:
-        for source in (self.manager.closures_state, self.manager.vehicle_status):
-            value = source.get("tonneau_percent_open")
-            if isinstance(value, int) and 0 <= value <= 100:
-                return value
-        return None
+        if self.manager.closure_motion("tonneau") in (5, 6):
+            return None
+        value = self.manager.preferred_closure_value(
+            self._bounded(self.manager.vehicle_status.get("tonneau_percent_open")),
+            self._bounded(self.manager.closures_state.get("tonneau_percent_open")),
+        )
+        return value if isinstance(value, int) else None
+
+    def _raw(self) -> int | None:
+        motion = self.manager.closure_motion("tonneau")
+        if motion is not None:
+            return motion
+        vcsec = self.manager.vehicle_status.get("closures_raw", {}).get("tonneau")
+        car = self.manager.closures_state.get("tonneau_state")
+        value = self.manager.preferred_closure_value(
+            vcsec if isinstance(vcsec, int) else None,
+            car if isinstance(car, int) else None,
+        )
+        return value if isinstance(value, int) else None
 
     @property
     def current_cover_position(self) -> int | None:
@@ -154,23 +171,25 @@ class TeslaTonneauCover(TeslaBLEEntity, CoverEntity):
 
     @property
     def is_closed(self) -> bool | None:
+        if self.manager.closure_motion("tonneau") in (5, 6):
+            return False
         percent = self._percent()
         if percent is not None:
             return percent == 0
-        raw = self.manager.vehicle_status.get("closures_raw", {}).get("tonneau")
-        if not isinstance(raw, int):
+        raw = self._raw()
+        if raw is None:
             return None
         return raw == 0
 
     @property
     def is_opening(self) -> bool | None:
-        raw = self.manager.vehicle_status.get("closures_raw", {}).get("tonneau")
-        return None if not isinstance(raw, int) else raw == 5
+        raw = self._raw()
+        return None if raw is None else raw == 5
 
     @property
     def is_closing(self) -> bool | None:
-        raw = self.manager.vehicle_status.get("closures_raw", {}).get("tonneau")
-        return None if not isinstance(raw, int) else raw == 6
+        raw = self._raw()
+        return None if raw is None else raw == 6
 
     async def async_open_cover(self, **kwargs) -> None:
         await self.manager.async_open_tonneau()

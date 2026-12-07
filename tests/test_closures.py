@@ -5,6 +5,7 @@ from custom_components.tesla_ble.closures import (
     frunk_stop_available,
     is_cybertruck,
     powered_frunk,
+    preferred_sample,
     reports_tonneau,
     trunk_close_available,
 )
@@ -23,6 +24,18 @@ def test_cybertruck_vin_is_the_powered_frunk_and_tonneau_fallback():
     assert reports_tonneau(CYBERTRUCK, {}, {})
     assert not reports_tonneau(MODEL_Y, {}, {})
     assert reports_tonneau(MODEL_Y, {"tonneau_percent_open": 40}, {})
+
+
+def test_stale_closures_poll_does_not_overwrite_a_newer_vcsec_sample():
+    older = 0
+    newer = 10
+    assert preferred_sample(100, newer, 0, older, vcsec_fresh=False) == 100
+    assert preferred_sample(100, newer, 0, older, vcsec_fresh=True) == 100
+    # A fresh VCSEC reading stays the authority even if carserver is timestamped later.
+    assert preferred_sample(100, older, 0, newer, vcsec_fresh=True) == 100
+    # Without a fresh VCSEC sample, the newer carserver reading is the fallback.
+    assert preferred_sample(100, older, 0, newer, vcsec_fresh=False) == 0
+    assert preferred_sample(None, None, 0, newer, vcsec_fresh=False) == 0
 
 
 def test_cybertruck_tailgate_is_open_only():

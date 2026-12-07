@@ -2105,3 +2105,70 @@ async def test_outlet_sensors_appear_only_when_the_car_reports_them(hass, sim, m
     manager._on_charge_state({**manager.charge_state, "outlet_state": 0})
     await hass.async_block_till_done()
     assert state_of(hass, "sensor", f"{VIN}_sensor_outlet_state") == "Off"
+
+
+async def test_stale_closures_poll_does_not_hide_an_open_tonneau(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: bool(manager.vehicle_status) and manager._vehicle.pending_command_count == 0)
+    now = dt_util.utcnow()
+    manager.closures_state = {"tonneau_percent_open": 0, "tonneau_state": 0}
+    manager.state_observed_at["closures_state"] = now - timedelta(minutes=10)
+    manager._on_vehicle_status(
+        {
+            **manager.vehicle_status,
+            "asleep": False,
+            "tonneau_percent_open": 100,
+            "closures_raw": {**(manager.vehicle_status.get("closures_raw") or {}), "tonneau": 1},
+        }
+    )
+    await hass.async_block_till_done()
+    assert state_of(hass, "cover", f"{VIN}_cover_tonneau") == "open"
+    assert (
+        float(
+            hass.states.get(er.async_get(hass).async_get_entity_id("cover", DOMAIN, f"{VIN}_cover_tonneau")).attributes[
+                "current_position"
+            ]
+        )
+        == 100
+    )
+
+
+async def test_user_command_asks_to_drop_queued_polls(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
+    calls = []
+    monkeypatch.setattr(manager, "_drop_queued_polls", lambda: calls.append("drop"))
+    manager._queue_infotainment_polls(tesla_ble.WakePolicy.NO_WAKE_SKIP, force=True)
+    await manager.async_open_frunk()
+    assert calls == ["drop"]
+
+
+async def test_silent_poll_pauses_the_next_poll_batch(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
+    manager._note_poll_silence(
+        SimpleNamespace(
+            success=False,
+            skipped=False,
+            failure=True,
+            may_have_succeeded=True,
+            error_message="no reply after one resend",
+        )
+    )
+    before = manager._vehicle.pending_command_count
+    await manager._async_handle_polls()
+    assert manager._vehicle.pending_command_count == before
+    assert manager._polls_paused()
+
+
+async def test_closure_watch_reads_vcsec_instead_of_infotainment(hass, sim, monkeypatch, hass_storage):
+    entry, _ = await setup_entry(hass, sim, monkeypatch, hass_storage)
+    manager = entry.runtime_data
+    await settle_until(hass, lambda: manager._vehicle.pending_command_count == 0)
+    manager._arm_closure_watch("tonneau", 5)
+    await manager._async_handle_polls()
+    assert manager._vehicle.pending_command_count == 1
+    assert manager.closure_motion("tonneau") == 5
