@@ -240,6 +240,7 @@ class TeslaBLEManager:
         self.rssi: int | None = None
         self.polling = True
         self.capabilities: set[str] = set()
+        self._powered_frunk_seen = False
 
         self._listeners: list[Callable[[], None]] = []
         self._last_activity = 0.0
@@ -677,6 +678,11 @@ class TeslaBLEManager:
         ):
             self._record_genuine_activity()
         self.vehicle_status = status
+        raw = (status.get("closures_raw") or {}).get("front_trunk")
+        if raw in (5, 6):
+            self._powered_frunk_seen = True
+        if "tonneau_percent_open" in status:
+            self._remember_capabilities({"tonneau_percent_open": status["tonneau_percent_open"]})
         if status.get("asleep") is not False:
             self._poll_policy.begin_probe_window(monotonic_ms(), 0)
             self._probe_pending = False
@@ -887,6 +893,9 @@ class TeslaBLEManager:
                 "cabin_overheat_protection",
                 "cop_activation_temperature",
                 "sun_roof_percent_open",
+                "tonneau_percent_open",
+                "tonneau_state",
+                "tonneau_in_motion",
             }
         }
         if not observed.issubset(self.capabilities):
@@ -1379,6 +1388,26 @@ class TeslaBLEManager:
 
     async def async_open_frunk(self) -> None:
         await self.async_command("Open Frunk", lambda cb: self._vehicle.open_frunk(cb))
+
+    async def async_close_frunk(self) -> None:
+        _LOGGER.info("%s: Close Frunk", self.device_name)
+        await self.async_command("Close Frunk", lambda cb: self._vehicle.close_frunk(cb))
+
+    async def async_stop_frunk(self) -> None:
+        _LOGGER.info("%s: Stop Frunk", self.device_name)
+        await self.async_command("Stop Frunk", lambda cb: self._vehicle.stop_frunk(cb))
+
+    async def async_open_tonneau(self) -> None:
+        _LOGGER.info("%s: Open Tonneau", self.device_name)
+        await self.async_command("Open Tonneau", lambda cb: self._vehicle.open_tonneau(cb))
+
+    async def async_close_tonneau(self) -> None:
+        _LOGGER.info("%s: Close Tonneau", self.device_name)
+        await self.async_command("Close Tonneau", lambda cb: self._vehicle.close_tonneau(cb))
+
+    async def async_stop_tonneau(self) -> None:
+        _LOGGER.info("%s: Stop Tonneau", self.device_name)
+        await self.async_command("Stop Tonneau", lambda cb: self._vehicle.stop_tonneau(cb))
 
     async def async_open_charge_port(self) -> None:
         await self.async_command("Open Charge Port", lambda cb: self._vehicle.open_charge_port(cb))

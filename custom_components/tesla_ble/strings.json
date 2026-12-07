@@ -166,6 +166,9 @@
       "frunk": {
         "name": "Frunk"
       },
+      "tonneau": {
+        "name": "Tonneau cover"
+      },
       "trunk": {
         "name": "Trunk"
       },
