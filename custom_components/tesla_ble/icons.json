@@ -23,6 +23,7 @@
     "cover": {
       "trunk": {"default": "mdi:car-back"},
       "frunk": {"default": "mdi:car"},
+      "tonneau": {"default": "mdi:car-lifted-pickup"},
       "charge_port": {"default": "mdi:ev-plug-tesla"}
     },
     "device_tracker": {
